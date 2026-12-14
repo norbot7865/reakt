@@ -1,0 +1,41 @@
+(cpp/raw "#include <gc/gc.h>
+#include <cstdint>
+namespace wk3 {
+  inline void *untag(jank::runtime::object_ref const target) {
+    return reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(target.raw()) & 0x0000'ffff'ffff'ffffull);
+  }
+  inline long long base_ok(jank::runtime::object_ref const target) {
+    return GC_base(untag(target)) == untag(target) ? 1 : 0;
+  }
+  /* A weak slot: the collector clears it once the target is otherwise unreachable. The slot is
+     GC_malloc_atomic memory, so it is not scanned and does not keep the target alive. */
+  inline long long make_slot(jank::runtime::object_ref const target) {
+    void **slot{ static_cast<void**>(GC_malloc_atomic(sizeof(void*))) };
+    *slot = untag(target);
+    GC_general_register_disappearing_link(slot, untag(target));
+    return reinterpret_cast<long long>(slot);
+  }
+  inline bool alive(long long slot) { return *reinterpret_cast<void**>(slot) != nullptr; }
+  inline void collect() { GC_gcollect(); }
+}")
+(def held (atom [1 2 3]))
+(println :base-ok (cpp/wk3.base_ok held))
+(def s1 (cpp/wk3.make_slot held))
+(def s2 (cpp/wk3.make_slot (atom [4 5 6])))
+(defn churn [] (dotimes [i 2000] (atom (vec (range 50)))))
+(churn)
+(cpp/wk3.collect)
+(cpp/wk3.collect)
+(prn :held-alive (cpp/wk3.alive s1) :dropped-alive (cpp/wk3.alive s2))
+
+;; Probe for kmetia-tdz. Run: jank run docs/weak_slot_probe.jank
+;; Held atoms stay alive; a dropped atom's slot is usually (not always) cleared.
+(def held (atom [1 2 3]))
+(println :base-ok (cpp/wk3.base_ok held))
+(def s1 (cpp/wk3.make_slot held))
+(def s2 (cpp/wk3.make_slot (atom [4 5 6])))
+(defn churn [] (dotimes [i 2000] (atom (vec (range 50)))))
+(churn)
+(cpp/wk3.collect)
+(cpp/wk3.collect)
+(prn :held-alive (cpp/wk3.alive s1) :dropped-alive (cpp/wk3.alive s2))
