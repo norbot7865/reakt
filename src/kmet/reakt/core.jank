@@ -1,31 +1,29 @@
 (ns kmet.reakt.core
-  "The native (ClojureNative/jank) reactive engine: reakt's reactions and
-   cursors over plain atoms, mirroring kmet.reakt.core's Babashka semantics
-   with the host's object model.
+  "The native (ClojureNative/jank) reactive engine: kmet.reakt.core's
+   Babashka semantics — auto-dependency-discovering reactions, cursors,
+   batching, writable cursors — over jank's object model. The structure
+   mirrors core.clj function for function (cell states, the :queued? dedup
+   flag, run-sync!'s mid-run and read-to-watch staleness checks, the
+   reentrancy-guarded flush!, watcher and hook isolation), so a behavior
+   difference between the two files is a bug unless listed here.
 
-   The two deviations from the Babashka engine, both forced by jank's
-   current object model (no protocols, records, reify or weak references):
+   Deliberate deviations, all forced by jank's current object model (no
+   protocols, records, reify or weak references):
 
-   - **Reads are an explicit function.** A reaction or cursor is a plain
-     map handle (`{:rx true …}`), not an IDeref, so `@r` does not compile
-     against one: read with `(deref-ref r)`. `tracked-deref` is unchanged
-     in shape — it is already the explicit channel the Babashka engine
-     uses for plain atoms — and reads of reactions/cursors inside it (or
-     inside another reaction's body) are tracked automatically.
-   - **No weak-reference registry.** The Babashka engine registers
-     dependency watches against a weak key so an unreachable reaction is
-     collected and its watches swept. jank has no WeakReference here, so
-     a reaction's dep watches hold the reaction until `dispose!`. The
-     engine was already owned-liveness-first (its own docstring: a
-     reaction nothing derefs could never be invalidated usefully), so the
-     contract is: the owner disposes (kmet.hikap.component pins the
-     reactions it validates; `add-on-dispose!` rides unchanged).
+   - **Reads are a function.** A reaction or cursor is a map handle
+     (`{:rx true :cell … :watch-key …}`), not an IDeref, so `@r` does not
+     reach the engine: read with `(deref-ref r)`. deref-ref also derefs
+     plain refs, so `@x` → `(deref-ref x)` is a mechanical port.
+     tracked-deref is unchanged.
+   - **No weak-reference registry.** A reaction's dependency watches hold
+     it until dispose!; nothing is collected behind the owner's back.
+     live-reaction-count counts created-and-not-disposed reactions.
+   - **Plain trackable refs are atoms.** jank vars take no watches, so
+     ref-kind classifies only atoms as :plain (Babashka: any IRef).
 
-   Everything else mirrors the Babashka engine: dependency capture through
-   tracked-deref and nested ref reads, =-gated invalidation, one dirty run
-   per flush! pass, current-value derefs outside reactions, sticky caught
-   errors, watch-ref watchers on output changes, the enqueue hook, and
-   writable cursors whose writes are =-gated and refuse after disposal."
+   Handles compare by value, and a value holds the reaction's own cell
+   atom (identity-compared), so two handles are = exactly when they are
+   the same reaction — they are safe as map keys and in watch tables."
   (:refer-clojure :exclude [derive]))
 
 ;; ═══════════════════════════════════════════════════════════════════════════
@@ -33,24 +31,24 @@
 ;; ═══════════════════════════════════════════════════════════════════════════
 
 (def ^:dynamic *tracking-scope*
-  "During a tracking scope, [ATOMS RX]: the two capture buckets, each an
-   atom of a map — ATOMS {ref value} for plain refs, RX {ref value} for
-   this library's. tracked-deref files each read into the bucket the ref's
-   kind selects. nil outside one."
+  "During a tracking scope, [ATOMS RX]: the two capture buckets track-render
+   builds its cache from, each an atom of a map — ATOMS is {ref value} for
+   plain refs, RX is {ref value} for library refs. tracked-deref files each
+   read into the bucket ref-kind selects. nil outside one."
   nil)
 
 (def ^:dynamic *on-tracked-read*
   "Called with each trackable REF and its kind (:plain or :rx) just before
-   tracked-deref derefs it inside a tracking scope — the watch-installation
-   point a render body's host uses. Nil outside a tracking scope."
+   tracked-deref derefs it inside a tracking scope (the watch-installation
+   point kmet.hikap.component/track-render uses). Nil outside one."
   nil)
 
 (def ^:dynamic *reaction-frame*
-  "The running reaction's capture frame ({:pending (atom #{}) :self rx}),
+  "The running reaction's capture frame ({:pending (atom {}) :self ref}),
    bound around reaction bodies. nil outside one."
   nil)
 
-(declare deref-ref dispose! unwatch-ref run! cursor-reset!)
+(declare deref-ref flush! dispose! run-sync! cursor-reset!)
 
 (defn in-reaction?
   "True when called inside a running reaction body (reads here become
@@ -59,12 +57,12 @@
   (some? *reaction-frame*))
 
 ;; ═══════════════════════════════════════════════════════════════════════════
-;; Ref kinds
+;; Ref kinds and the native error funnel
 ;; ═══════════════════════════════════════════════════════════════════════════
 
 (defn rx-ref?
-  "True for this library's refs (reactions, cursors): a map handle with
-   :rx true. The native replacement for the RXRef protocol's satisfies?."
+  "True for this library's refs (reactions, cursors): a map handle carrying
+   :rx true. The native stand-in for the RXRef protocol's satisfies?."
   [ref]
   (and (map? ref) (true? (:rx ref))))
 
@@ -73,12 +71,56 @@
   [ref]
   (rx-ref? ref))
 
-(defn trackable-ref?
-  "True when tracked-deref can read REF: a plain atom or one of this
-   library's refs. Volatiles and delays never take watches."
+(defn- plain-ref?
   [ref]
-  (or (rx-ref? ref)
-      (= "atom" (type ref))))
+  (= "atom" (type ref)))
+
+(defn- ref-kind
+  "Classify REF for dependency capture: :plain (atoms — core add-watch
+   works), :rx (library refs), or nil (volatiles, delays, vars: read but
+   never tracked)."
+  [ref]
+  (cond
+    (plain-ref? ref) :plain
+    (rx-ref? ref) :rx
+    :else nil))
+
+(defn trackable-ref?
+  "True when REF can be a tracked dependency — see ref-kind."
+  [ref]
+  (some? (ref-kind ref)))
+
+(defn- cell-of [r] (:cell r))
+
+(defn- rx-of
+  "The reaction a handle stands for: a writable cursor's inner reaction,
+   or the handle itself. Watchers, disposers and the auto-run callback
+   always receive this one (as on Babashka, where the cursor delegates)."
+  [r]
+  (or (:inner r) r))
+
+(defn- warn!
+  [prefix e]
+  (binding [*out* *err*]
+    (println prefix (ex-message e))))
+
+(defmacro ^:private isolated
+  "Run BODY; a thrown object or C++ exception is reported on *err* under
+   PREFIX and swallowed (watch callbacks run on the mutator's thread)."
+  [prefix & body]
+  `(try
+     ~@body
+     (catch cpp/jank.runtime.object_ref e#
+       (warn! ~prefix e#))
+     (catch cpp/std.exception e#
+       (binding [*out* *err*]
+         (println ~prefix (cpp/.what e#))))))
+
+(defn- native-ex
+  "A C++ exception as an ex-info, so the caught-error paths store and
+   rethrow one kind of value."
+  [what]
+  (ex-info (str "kmet.reakt.core: native exception: " what) {}))
 
 (defn changed?
   "Reagent-style change gate: identical? fast path, structural = otherwise."
@@ -86,213 +128,339 @@
   (not (or (identical? a b) (= a b))))
 
 (defn record-dep!
-  "File REF (with its just-read VALUE) into the running reaction's capture
-   frame. Idempotent per run."
+  "Record REF — with the VALUE the body read — in the running reaction's
+   pending-dependency map. The value is what run-sync!'s post-run staleness
+   check compares against REF's current value."
   [ref value]
-  (when-let [frame *reaction-frame*]
-    (swap! (:pending frame) conj [ref value]))
+  (when-some [{:keys [pending self]} *reaction-frame*]
+    (when-not (identical? self ref)
+      (swap! pending assoc ref value)))
   nil)
 
 (defn tracked-deref
-  "Deref REF recording the read: into a running reaction's frame (the ref
-   becomes a dependency) and into a tracking scope's buckets when one is
-   bound. The one channel a hand-written body uses for its reactive reads;
-   deref-ref (this library's refs) tracks itself the same way."
+  "Deref REF recording the read in every active capture frame: the
+   tracking scope (*tracking-scope*, filed by ref-kind) and the running
+   reaction (*reaction-frame*). *on-tracked-read* runs BEFORE the read, so
+   a watch it installs cannot miss a write landing in between. Untrackable
+   refs (volatiles, delays) are read but never recorded."
   [ref]
+  (let [kind (ref-kind ref)]
+    (when (and kind *on-tracked-read*)
+      (*on-tracked-read* ref kind))
+    (let [v (deref-ref ref)]
+      (when kind
+        (when-some [[atoms rx] *tracking-scope*]
+          (case kind
+            :plain (swap! atoms assoc ref v)
+            :rx (swap! rx assoc ref v)))
+        (record-dep! ref v))
+      v)))
+
+;; ═══════════════════════════════════════════════════════════════════════════
+;; Universal watching
+;; ═══════════════════════════════════════════════════════════════════════════
+
+(defn watch-ref
+  "add-watch for any reactive ref: plain atoms go through core add-watch,
+   library refs through their own registry. F receives
+   (key ref old-val new-val) either way. Returns REF."
+  [ref key f]
   (if (rx-ref? ref)
-    (do
-      (when *on-tracked-read* (*on-tracked-read* ref :rx))
-      (let [v (deref-ref ref)]
-        (record-dep! ref v)
-        (when-let [[_ _ rx] *tracking-scope*]
-          (swap! rx assoc ref v))
-        v))
-    (do
-      (when *on-tracked-read* (*on-tracked-read* ref :plain))
-      (let [v (deref ref)]
-        (record-dep! ref v)
-        (when-let [[atoms _ _] *tracking-scope*]
-          (swap! atoms assoc ref v))
-        v))))
+    (do (swap! (cell-of ref) assoc-in [:watches key] f)
+        ref)
+    (add-watch ref key f)))
+
+(defn unwatch-ref
+  "remove-watch counterpart of watch-ref. A manual reaction
+   (:auto-run? false) disposes itself when its last watcher leaves
+   (Reagent's GC hygiene; dispose is terminal)."
+  [ref key]
+  (if (rx-ref? ref)
+    (let [c (cell-of ref)
+          was (:watches @c)]
+      (swap! c update :watches dissoc key)
+      (when (and (seq was)
+                 (empty? (:watches @c))
+                 (false? (:auto-run? @c)))
+        (dispose! ref))
+      ref)
+    (remove-watch ref key)))
 
 ;; ═══════════════════════════════════════════════════════════════════════════
-;; The queue
+;; Batch queue — drained by flush!
 ;; ═══════════════════════════════════════════════════════════════════════════
 
-(def ^:private queue (atom []))
-(def ^:private live-count (atom 0))
-(def ^:private enqueue-hook (atom nil))
 (def ^:private max-rounds 100)
 
+(defonce ^:private queue (atom []))
+
+(defonce ^:private flushing? (atom false))
+
+(defonce ^:private enqueue-hook (atom nil))
+
+(defonce ^:private live-count (atom 0))
+
 (defn set-enqueue-hook!
-  "Install F, called with the rx when one is enqueued (the parked render
-   loop's wake-up). nil clears."
+  "Install F (no arguments) as the batch-queue wake hook: called on the
+   mutating thread when a reaction is newly ENQUEUED. nil clears. A
+   throwing hook is reported and swallowed."
   [f]
   (reset! enqueue-hook f)
   nil)
 
-(defn- notify-enqueued! [rx]
-  (when-let [f @enqueue-hook] (f rx))
+(defn- notify-enqueued!
+  []
+  (when-some [f @enqueue-hook]
+    (isolated "kmet.reakt.core enqueue hook error:" (f)))
   nil)
 
+(defn- enqueue!
+  "Queue R unless it is already waiting (the :queued? flag in R's cell,
+   set atomically with the dirty state); wake the host once per newly
+   queued reaction."
+  [r]
+  (let [c (cell-of r)
+        added? (volatile! false)]
+    (swap! c (fn [m]
+               (if (:queued? m)
+                 (assoc m :state :dirty :caught nil)
+                 (do (vreset! added? true)
+                     (assoc m :state :dirty :caught nil :queued? true)))))
+    (when @added?
+      (swap! queue conj r)
+      (notify-enqueued!)))
+  nil)
+
+(defn- take-batch!
+  "Atomically remove and return everything currently queued."
+  []
+  (first (swap-vals! queue (fn [_] []))))
+
 (defn queued-count
-  "How many reactions are waiting for the next flush!."
+  "Number of reactions waiting in the batch queue."
   []
   (count @queue))
 
 (defn live-reaction-count
-  "Reactions created and not yet disposed."
+  "Reactions created and not yet disposed (no weak registry on this host)."
   []
   @live-count)
 
-(defn- enqueue!
-  [rx]
-  (when-not (contains? @queue rx)
-    (swap! queue conj rx)
-    (notify-enqueued! rx))
-  nil)
-
 (defn discard-queued!
-  "Drop every queued reaction without running it (test teardown)."
+  "Teardown-only: drop every queued reaction without running it."
   []
   (reset! queue [])
   nil)
 
-(defn- take-batch!
+(defn- force-run-rx!
+  "Bring R current unless disposed (always recomputes; retries sticky
+   failures)."
+  [r]
+  (when-not (= :disposed (:state @(cell-of r)))
+    (run-sync! r)))
+
+(defn- drain!
+  "flush!'s loop: nil when the queue settled, else the error to throw."
   []
-  ;; swap! answers the NEW state, so the batch is read before the reset
-  (let [batch @queue]
-    (reset! queue [])
-    (or batch [])))
+  (loop [round 0]
+    (let [batch (take-batch!)]
+      (if (empty? batch)
+        nil
+        (let [error (volatile! nil)]
+          ;; Run every entry even if one throws: the batch is already
+          ;; dequeued, so bailing early would strand the rest dirty.
+          (doseq [r batch]
+            (let [caught (try
+                           (let [c (cell-of r)]
+                             (if (contains? #{:idle :failed} (:state @c))
+                               (swap! c dissoc :queued?)
+                               (force-run-rx! r)))
+                           nil
+                           (catch cpp/jank.runtime.object_ref e e)
+                           (catch cpp/std.exception e (native-ex (cpp/.what e))))]
+              (when (and caught (nil? @error))
+                (vreset! error caught))))
+          (cond
+            @error @error
+            (> round max-rounds)
+            (ex-info "kmet.reakt.core: reaction queue did not settle (cyclic reactions?)"
+                     {:rounds round})
+            :else (recur (inc round))))))))
 
 (defn flush!
-  "Run every queued (dirty) reaction once per pass, newest-registered
-   value winning, until the queue is quiet or MAX-ROUNDS passes elapse
-   (a reaction whose body enqueues another is a cycle; the round cap turns
-   it into data, not a hang). Returns the number of runs."
+  "Drain the batch queue: bring every queued reaction current, repeating
+   until empty (chained updates settle within one flush). Throws when the
+   queue does not settle within max-rounds passes. A throwing reaction
+   surfaces its error AFTER the batch finished draining. Reentrant calls are
+   no-ops; the outer drain wins. Returns nil."
   []
-  (loop [round 0, runs 0]
-    (let [batch (take-batch!)]
-      (if (or (empty? batch) (>= round max-rounds))
-        runs
-        (recur (inc round)
-               (+ runs (count (doall
-                               (mapv (fn [rx]
-                                       (let [st (:state @(:cell rx))]
-                                         (when (contains? #{:dirty :unrun} st)
-                                           (run! rx))))
-                                     batch)))))))))
+  (when (and (pos? (count @queue))
+             (compare-and-set! flushing? false true))
+    ;; no try/finally here: jank's finally does not combine reliably with
+    ;; catches, and drain! already turns every body failure into a value
+    (let [error (drain!)]
+      (reset! flushing? false)
+      (when error (throw error))))
+  nil)
 
 ;; ═══════════════════════════════════════════════════════════════════════════
-;; Reactions
+;; Reaction
 ;; ═══════════════════════════════════════════════════════════════════════════
 
+;; Cell states: :unrun → :idle (cached value valid) → :dirty (a dep changed)
+;; → :busy (body running) → :failed (body threw; :caught is sticky until the
+;; next change or force-run!). :disposed is terminal.
+
+(defn- identical-member?
+  [coll ref]
+  (boolean (some #(identical? % ref) coll)))
+
+(defn- same-refs?
+  [a b]
+  (let [n (count a)]
+    (and (= n (count b))
+         (loop [i 0]
+           (if (= i n)
+             true
+             (and (identical? (nth a i) (nth b i))
+                  (recur (inc i))))))))
 
 (defn- dep-handler
-  "The watch every dependency of RX carries: mark dirty and enqueue (or
-   hand the rx to the :auto-run? fn) when the dep changed by =. Isolated -
-   it runs on the mutator's thread. A disposed reaction stays dead: a watch
-   can fire once after dispose."
-  [rx]
-  (fn [old new]
-    (let [c (:cell rx)
-          state (:state @c)
-          auto-run? (:auto-run? @c)]
-      (when (and (changed? old new)
-                 (not= :dirty state)
-                 (not= :disposed state))
-        (swap! c assoc :state :dirty :caught nil)
-        (if (fn? auto-run?)
-          (auto-run? rx)
-          (enqueue! rx))))))
-(defn- watch-plain!
-  [atom-ref key f]
-  (add-watch atom-ref key (fn [_k _r old new] (f old new))))
+  "The watch every dependency of R carries (key ref old new): mark dirty
+   and enqueue (or hand R to the :auto-run? fn) when the dep changed by =.
+   A disposed reaction stays dead; failures never reach the mutator."
+  [r]
+  (fn [_key _ref old new]
+    (isolated "kmet.reakt.core dep-handler error:"
+      (let [c (cell-of r)
+            {:keys [state auto-run?]} @c]
+        (when (and (changed? old new)
+                   (not= :dirty state)
+                   (not= :disposed state))
+          (if (fn? auto-run?)
+            (do (swap! c assoc :state :dirty :caught nil)
+                (auto-run? r))
+            (enqueue! r)))))))
 
-(defn watch-ref
-  "Register watcher F under KEY on REF — plain atoms take the core path,
-   this library's refs their own registry. F is (fn [old new]) on this
-   host (the JVM/Babashka engine passes [key ref old new]; the key and ref
-   are already the caller's). A reaction's watchers fire only when its
-   OUTPUT changes by =."
-  [ref key f]
+(defn- update-watching!
+  "Set-diff the dependency set by identity: watch new refs, unwatch dropped
+   ones. Returns the newly watched refs."
+  [r collected]
+  (let [c (cell-of r)
+        collected (vec collected)
+        watching (:watching @c)
+        watch-key (:watch-key r)]
+    (if (same-refs? watching collected)
+      []
+      (let [added (vec (remove #(identical-member? watching %) collected))
+            dropped (filter #(not (identical-member? collected %)) watching)]
+        (doseq [dep added]
+          (watch-ref dep watch-key (dep-handler r)))
+        (doseq [dep dropped]
+          (unwatch-ref dep watch-key))
+        (swap! c assoc :watching collected)
+        added))))
+
+(defn- notify-watchers!
+  [r old new]
+  (doseq [[key f] (:watches @(cell-of r))]
+    (isolated "kmet.reakt.core watcher error:"
+      (f key r old new))))
+
+(defn- run-body
+  "Run the reaction body under a capture frame: {:value v} or {:caught e}."
+  [r pending]
+  (try
+    {:value (binding [*reaction-frame* {:pending pending :self r}]
+              ((:f @(cell-of r))))}
+    (catch cpp/jank.runtime.object_ref e {:caught e})
+    (catch cpp/std.exception e {:caught (native-ex (cpp/.what e))})))
+
+(defn- run-sync!
+  "Bring R current synchronously — core.clj's run-sync!, step for step."
+  [r]
+  (let [c (cell-of r)]
+    (loop [guard 0]
+      (let [{:keys [state value]} @c]
+        (cond
+          (= :disposed state) nil
+          ;; Reentrant read of R inside R's own body: the value being
+          ;; replaced, never infinite recursion.
+          (= :busy state) value
+          (> guard max-rounds)
+          (throw (ex-info "kmet.reakt.core: reaction did not converge after repeated mid-run invalidation"
+                          {:rounds guard}))
+          :else
+          (if (= :disposed (:state @c))
+            nil
+            ;; BUSY before the body: a :dirty seen after it can only be a
+            ;; dep written while the body ran.
+            (let [_ (swap! c assoc :state :busy)
+                  pending (atom {})
+                  outcome (run-body r pending)]
+              (when-some [e (:caught outcome)]
+                (swap! c assoc :state :failed :caught e :queued? false)
+                (throw e))
+              (let [result (:value outcome)
+                    collected @pending]
+                (if (= :disposed (:state @c))
+                  nil
+                  (let [added (update-watching! r (keys collected))
+                        {:keys [rerun-without-deps? exempt?]} @c]
+                    (swap! c assoc :value result :caught nil :queued? false
+                           :state (cond
+                                    (= :dirty (:state @c)) :dirty
+                                    ;; written between its read and the
+                                    ;; watch registration: add-watch never
+                                    ;; replays, so compare as-read values
+                                    (some (fn [dep]
+                                            (try (changed? (get collected dep)
+                                                           (deref-ref dep))
+                                                 (catch cpp/jank.runtime.object_ref _ true)))
+                                          added) :dirty
+                                    (and rerun-without-deps?
+                                         (empty? (remove exempt? (keys collected)))) :unrun
+                                    :else :idle))
+                    (when (changed? result value)
+                      (notify-watchers! r value result))
+                    (if (= :dirty (:state @c))
+                      (recur (inc guard))
+                      result)))))))))))
+
+(defn- deref-rx
+  "core.clj's deref-fn: the current value of reaction R."
+  [r]
+  (let [c (cell-of r)
+        {:keys [state value caught]} @c]
+    (cond
+      (= :disposed state) nil
+      ;; sticky failure: rethrow without re-executing the body
+      (some? caught) (throw caught)
+      (= :busy state) value
+      :else (do
+              ;; non-reactive reads settle the queue first
+              (when (nil? *reaction-frame*)
+                (flush!))
+              (let [{:keys [state value caught]} @c]
+                (cond
+                  (= :disposed state) nil
+                  (some? caught) (throw caught)
+                  (= :busy state) value
+                  (= :idle state) value
+                  :else (run-sync! r)))))))
+
+(defn deref-ref
+  "The native read — what `@r` is on the JVM/Babashka hosts. A library ref
+   answers its CURRENT value (settling the queue outside reactions, running
+   unrun/dirty bodies inline, rethrowing a sticky failure) and records
+   itself into an enclosing reaction; a disposed ref answers nil. Any other
+   ref is derefed as-is (untracked: use tracked-deref for tracked reads)."
+  [ref]
   (if (rx-ref? ref)
-    (do (swap! (:cell ref) assoc-in [:watches key] f)
-        nil)
-    (watch-plain! ref key f))
-  nil)
-
-(defn unwatch-ref
-  "Drop the watcher KEY from REF."
-  [ref key]
-  (if (rx-ref? ref)
-    (do (swap! (:cell ref) update :watches dissoc key)
-        nil)
-    (remove-watch ref key))
-  nil)
-
-(defn add-on-dispose!
-  "F runs (with the rx) when RX is disposed. Registration after disposal
-   runs F immediately."
-  [rx f]
-  (let [c (:cell rx)]
-    (if (= :disposed (:state @c))
-      (f rx)
-      (swap! c update :on-dispose conj f)))
-  nil)
-
-(defn reaction-state
-  "The live state map of RX (introspection and tests)."
-  [rx]
-  @(:cell rx))
-
-(defn- notify-watches!
-  "Fire RX's output watchers when the run changed the value by =."
-  [c old new]
-  (when (changed? old new)
-    (doseq [[_k f] (:watches @c)]
-      (try
-        (f old new)
-        (catch cpp/jank.runtime.object_ref e
-          (println "kmet.reakt.core watch error:" (ex-message e)))))))
-
-(defn- run!
-  "Run RX's body under a capture frame; swap in the collected deps
-  (watching added, unwatching dropped); cache the value (or the caught
-  error, which derefs rethrow without re-execution — sticky). Returns the
-   run's outcome map."
-  [rx]
-  (let [c (:cell rx)
-        {:keys [state]} @c
-        old (:value @c)
-        ran-before? (contains? #{:alive :dirty} state)
-        pending (atom #{})
-        frame {:pending pending :self rx}
-        result (try
-                 {:value (binding [*reaction-frame* frame]
-                           ((:f @c)))}
-                 (catch cpp/jank.runtime.object_ref e
-                   {:caught e}))]
-    (let [collected (into #{} (map first) @pending)]
-      ;; set-diff the watching list, identity-flavored
-      (let [{:keys [watching]} @c
-            watching (or watching [])
-            added (vec (remove #(some (fn [w] (identical? w %)) watching) collected))
-            dropped (vec (filter #(and (some (fn [w] (identical? w %)) watching)
-                                      (not (some (fn [w] (identical? w %)) collected)))
-                                 watching))]
-        (doseq [dep added] (watch-ref dep (:watch-key rx) (dep-handler rx)))
-        (doseq [dep dropped] (unwatch-ref dep (:watch-key rx)))
-        (swap! c assoc :watching (vec collected)))
-    (if (:caught result)
-      (do (swap! c assoc :state :alive :caught (:caught result))
-          {:caught (:caught result)})
-      (let [new (:value result)]
-        (swap! c assoc :state :alive :value new :caught nil)
-        ;; watchers fire on CHANGES: never on the first run (there is no
-        ;; previous output to have changed from)
-        (when ran-before? (notify-watches! c old new))
-        {:value new})))))
+    (let [v (deref-rx (rx-of ref))]
+      (record-dep! ref v)
+      v)
+    (deref ref)))
 
 (defn make-reaction
   "Wrap F in a reaction: running it captures every tracked read as a
@@ -300,135 +468,125 @@
    brought current at the next flush!. Watchers registered through
    watch-ref fire only when F's OUTPUT changes by =.
 
-   Options (the Babashka engine's):
-     :auto-run?  true (default) — dep changes enqueue for the next flush!;
-                 a fn — callback scheduling (the fn receives the reaction);
-                 false — manual: also enqueued, caches between runs
+   Options (as on Babashka):
+     :auto-run? true (default) — dep changes enqueue for the next flush!;
+                false — manual track: caches, runs lazily, disposes itself
+                when its last watcher is removed;
+                a fn — callback scheduling (the fn receives the reaction)
+     :rerun-without-deps? — a run that collects no tracked deps beyond
+                :implicit-deps stays :unrun (re-runs on next read)
+     :implicit-deps — refs ignored by that emptiness check
      :on-dispose — a fn run at disposal (with the reaction)
 
-   On this host the reaction is a map handle: read it with deref-ref,
-   watch it with watch-ref, kill it with dispose! — an unowned reaction is
-   never collected (no weak references), so the owner disposes."
+   The reaction is a map handle: read it with deref-ref, kill it with
+   dispose! — it is never collected while its deps are reachable."
   ([f] (make-reaction f nil))
-  ([f {:keys [auto-run? on-dispose] :or {auto-run? true} :as _opts}]
+  ([f {:keys [auto-run? rerun-without-deps? implicit-deps on-dispose]
+       :or {auto-run? true}}]
    (swap! live-count inc)
    {:rx true
-    :watch-key (gensym "rx")
+    :watch-key {:rx-watch (gensym "rx")}
     :cell (atom {:f f :state :unrun :value nil :watching []
-                 :watches {} :caught nil :auto-run? auto-run?
-                 :on-dispose (if on-dispose [on-dispose] [])})}))
+                 :watches {} :caught nil :queued? false
+                 :auto-run? auto-run?
+                 :rerun-without-deps? rerun-without-deps?
+                 :exempt? (set implicit-deps)
+                 :on-dispose (if (some? on-dispose) [on-dispose] [])})}))
 
-(defn deref-ref
-  "The native read: what `@rx` is on the JVM/Babashka hosts. Settles the
-   queue first, then answers CURRENT — running the body inline when dirty
-   or unrun. A sticky caught error rethrows (the body is not re-executed;
-   force-run! retries, the next dep change clears it). Records the read
-   into an enclosing reaction's frame, so nested reads are tracked. A
-   disposed ref answers nil — the Babashka engine's inert-cursor
-   contract."
-  [rx]
-  (when-not (rx-ref? rx)
-    (throw (ex-info (str "kmet.reakt.core/deref-ref: not a reactive ref: "
-                         (pr-str rx))
-                    {:ref rx})))
-  (flush!)
-  (let [c (:cell rx)]
-    (when (contains? #{:dirty :unrun} (:state @c))
-      (run! rx))
-    (let [{:keys [state value caught]} @c]
-      ;; a disposed ref answers nil — the Babashka engine's inert-cursor
-      ;; contract (writes through dead lenses are refused at the source,
-      ;; reads never resurrect anything)
-      (if (= :disposed state)
-        nil
-        (do (when caught (throw caught))
-            (when *reaction-frame*
-              (record-dep! rx value))
-            value)))))
+(defn reaction-state
+  "Debugging introspection: {:state :value :watching} of R."
+  [r]
+  (let [{:keys [state value watching]} @(cell-of r)]
+    {:state state :value value :watching watching}))
 
 (defn force-run!
-  "Bring RX current without going through a read: settle the queue, then
-   recompute — always (Reagent's run), which is also the retry through a
-   sticky caught error. Returns the run's outcome; a disposed rx is a
-   no-op (nil)."
-  [rx]
-  (when (rx-ref? rx)
-    (let [c (:cell rx)]
-      (when (not= :disposed (:state @c))
-        (flush!)
-        (when-not (= :disposed (:state @c))
-          (swap! c assoc :caught nil)
-          (run! rx))))))
+  "Flush the batch queue, then bring R current synchronously — Reagent's
+   run. Retries through sticky failures; always recomputes."
+  [r]
+  (flush!)
+  (when (rx-ref? r)
+    (force-run-rx! (rx-of r))))
 
 (defn invalidate!
-  "Mark RX dirty and enqueue it, as a dependency change would. Returns nil."
-  [rx]
-  (let [c (:cell rx)]
-    (when-not (= :disposed (:state @c))
-      (do (swap! c assoc :state :dirty :caught nil)
-          (enqueue! rx))))
+  "Force R's next read to re-run its body although no dependency changed.
+   Marks R :dirty (no enqueue); disposed refs are ignored. Returns nil."
+  [r]
+  (when (rx-ref? r)
+    (swap! (cell-of r)
+           (fn [{:keys [state] :as c}]
+             (if (= :disposed state)
+               c
+               (assoc c :state :dirty :caught nil)))))
   nil)
+
+(defn add-on-dispose!
+  "Register F to run when R is disposed; F receives R (for a writable
+   cursor, its inner reaction). Returns R."
+  [r f]
+  (when (rx-ref? r)
+    (swap! (cell-of r) update :on-dispose (fnil conj []) f))
+  r)
 
 (defn dispose!
-  "Kill RX: unwatch its deps, purge it from the queue, run the
-   on-dispose hooks. Idempotent."
-  [rx]
-  (when (rx-ref? rx)
-    (let [c (:cell rx)]
+  "Kill R: unwatch every dependency, drop watchers, leave the queue, then
+   run the disposers. Later reads answer nil. Idempotent."
+  [r]
+  (when (rx-ref? r)
+    (let [r (rx-of r)
+          c (cell-of r)]
       (when-not (= :disposed (:state @c))
-        (let [{:keys [watching on-dispose]} @c]
-          (doseq [dep watching] (unwatch-ref dep (:watch-key rx)))
-          (swap! queue (fn [q] (vec (remove #(identical? % rx) q))))
-          (swap! c assoc :state :disposed :watching [] :watches {}
-                 :value nil :caught nil)
-          (swap! live-count dec)
-          (doseq [f on-dispose] (f rx))))))
+        (doseq [dep (:watching @c)]
+          (unwatch-ref dep (:watch-key r)))
+        (swap! queue (fn [q] (filterv #(not (identical? (cell-of %) c)) q)))
+        (swap! c assoc :state :disposed :watching []
+               :watches {} :value nil :caught nil :queued? false)
+        (swap! live-count dec)
+        (doseq [f (:on-dispose @c)]
+          (f r)))))
   nil)
 
+;; ═══════════════════════════════════════════════════════════════════════════
+;; Public sugar
+;; ═══════════════════════════════════════════════════════════════════════════
+
 (defn derive
-  "A derived reactive ref over DEPS: sugar over make-reaction whose body
-   reads every dep through a tracked deref and applies F to their current
-   values. Recomputes when any dep changes by =."
+  "A derived reactive ref over DEPS: F applied to the deps' current values,
+   read through tracked-deref. Recomputes when any dep changes by =."
   [deps f]
   (make-reaction (fn [] (apply f (mapv tracked-deref deps)))))
 
 (defmacro reaction
-  "Form-1 reactive body: (reaction body...) ≡ (make-reaction (fn [] body...)).
-   Deps are discovered at read time — read atoms via tracked-deref (or
-   deref-ref other reactions/cursors) inside."
+  "Form-1 reactive body: (reaction body...) ≡ (make-reaction (fn [] body...))."
   [& body]
   `(make-reaction (fn [] ~@body)))
 
-;; ═══════════════════════════════════════════════════════════════════════════
-;; Cursors
-;; ═══════════════════════════════════════════════════════════════════════════
+(defn- get-path
+  "get-in that answers V for an empty PATH (jank's get-in answers nil)."
+  [v path]
+  (if (seq path) (get-in v path) v))
 
 (defn cursor
-  "A derived view over SOURCE at PATH: (get-in (tracked-deref source) path)
-   with the source read captured, so reactions reading the cursor track
-   the source. PATH is a seq, or varargs keys. Implemented as an
-   auto-running reaction (the Reagent ≥0.10 model). Read with deref-ref."
+  "A derived view over SOURCE at PATH (a seq, or varargs keys): the
+   source read is tracked, so readers of the cursor track the source."
   ([source path]
    (let [path (if (sequential? path) path [path])]
-     ;; an empty path is the whole value: jank's get-in answers nil for
-     ;; (get-in v []) where Clojure answers v
-     (make-reaction (if (seq path)
-                      #(get-in (tracked-deref source) path)
-                      #(tracked-deref source)))))
+     (make-reaction #(get-path (tracked-deref source) path))))
   ([source k & ks]
    (cursor source (cons k ks))))
 
+;; ═══════════════════════════════════════════════════════════════════════════
+;; Writable cursors
+;; ═══════════════════════════════════════════════════════════════════════════
+
 (defn writable-cursor?
-  "True for refs created by writable-cursor — the write-capable lens over a
-   source ref. Plain atoms, read-only cursors and reactions answer false."
+  "True for refs created by writable-cursor."
   [ref]
-  (and (map? ref) (true? (:writable ref))))
+  (and (rx-ref? ref) (true? (:writable ref))))
 
 (defn- write-through!
-  "The lens's write half: put V into SOURCE at PATH, V when it landed.
-   SOURCE is a plain ref or another writable cursor — nested lenses
-   compose, and a refusal anywhere up the chain (a disposed lens)
-   propagates as nil."
+  "Put V into SOURCE at PATH: V when it landed, nil when refused. A
+   writable-cursor source is written through its own setter, so nested
+   lenses compose and a refusal anywhere up the chain propagates."
   [source path v]
   (if (writable-cursor? source)
     (cursor-reset! source (if (seq path) (assoc-in (deref-ref source) path v) v))
@@ -440,49 +598,35 @@
   (= :disposed (:state (reaction-state rx))))
 
 (defn writable-cursor
-  "A writable cursor (lens) over SOURCE at PATH — the read-write sibling of
-   cursor. Reads are (get-in @source path), tracked exactly like a
+  "A writable cursor (lens) over SOURCE at PATH: reads track like a
    cursor's (read with deref-ref); cursor-reset!/cursor-swap! write back
-   through the source with assoc-in and return the new value.
-
-   Writes are =-gated: an equal value touches neither the source nor its
-   watchers. Keep writable cursors for state the UI EDITS; read-only
-   derivation stays on cursor. SOURCE is a plain atom or another writable
-   cursor (a reaction source throws — no write-back path). PATH is a seq
-   or varargs keys, [] for the whole value.
-
-   Create one ONCE per owner and dispose it when the owner goes away: a
-   disposed cursor is inert — reads answer nil and writes are ignored
-   (nil), so nothing writes back through a dead lens. The handle delegates its watch/dispose
-   surface to the inner reaction: watch-ref, add-on-dispose!,
-   force-run! and dispose! all reach it."
+   with assoc-in, =-gated. SOURCE is a plain atom or another writable
+   cursor (anything else throws). A disposed cursor is inert: reads answer
+   nil and writes are refused (nil). watch-ref, add-on-dispose!,
+   force-run! and dispose! reach its inner reaction."
   ([source path]
    (let [path (if (sequential? path) path [path])]
-     (when-not (or (writable-cursor? source)
-                   (= "atom" (type source)))
-       (throw (ex-info (str "kmet.reakt.core/writable-cursor: source must be "
-                            "a plain atom or another writable cursor — "
-                            (pr-str (type source)) " has no write-back path")
-                       {:source source})))
-     (let [rx (make-reaction (if (seq path)
-                              #(get-in (tracked-deref source) path)
-                              #(tracked-deref source)))]
+     (when-not (or (writable-cursor? source) (plain-ref? source))
+       (throw (ex-info
+               (str "kmet.reakt.core/writable-cursor: source must be "
+                    "a plain atom or another writable cursor — "
+                    (pr-str (type source))
+                    " has no write-back path (a read-only cursor "
+                    "and a reaction are read-only)")
+               {:source source})))
+     (let [rx (make-reaction #(get-path (tracked-deref source) path))]
        (assoc rx
-              :writable true :source source :path path
+              :writable true
+              :inner rx
               :cursor-set (fn [v]
                             (when-not (disposed-lens? rx)
-                              (let [current (deref-ref rx)]
-                                (if (changed? current v)
-                                  (write-through! source path v)
-                                  v))))
+                              (if (changed? (deref-ref rx) v)
+                                (write-through! source path v)
+                                v)))
               :cursor-apply (fn [f args]
                               (when-not (disposed-lens? rx)
                                 (let [current (deref-ref rx)
-                                      ;; a nil or empty arg list is no args:
-                                      ;; jank's apply would pass (nil) through
-                                      v (if (and (seq args) (seqable? args))
-                                          (apply f current args)
-                                          (f current))]
+                                      v (apply f current args)]
                                   (if (changed? current v)
                                     (write-through! source path v)
                                     v))))))))
@@ -491,26 +635,27 @@
 
 (defn- not-writable!
   [fname ref]
-  (throw (ex-info (str "kmet.reakt.core/" fname ": not a writable cursor — "
-                       "make one over the source with writable-cursor")
-                   {:ref ref})))
+  (throw (ex-info
+          (str "kmet.reakt.core/" fname ": not a writable cursor — make one "
+               "over the source with kmet.reakt.core/writable-cursor "
+               "(a read-only cursor has no path to write back to, and a "
+               "plain atom is written with swap!/reset! directly)")
+          {:ref ref})))
 
 (defn cursor-reset!
-  "Write V through writable cursor CUR into its source (assoc-in at CUR's
-   path); the new value, or nil when the write could not land (CUR, or a
-   lens it writes through, is disposed)."
+  "Write V through writable cursor CUR; V, or nil when the write could not
+   land (CUR or a lens it writes through is disposed). Throws when CUR is
+   not a writable cursor."
   [cur v]
   (if (writable-cursor? cur)
     ((:cursor-set cur) v)
     (not-writable! "cursor-reset!" cur)))
 
 (defn cursor-swap!
-  "Apply F (with ARGS) to CUR's current value and write the result back;
-   the new value, or nil when the write could not land."
-  ([cur f] (if (writable-cursor? cur)
-             ((:cursor-apply cur) f nil)
-             (not-writable! "cursor-swap!" cur)))
-  ([cur f & args]
-   (if (writable-cursor? cur)
-     ((:cursor-apply cur) f args)
-     (not-writable! "cursor-swap!" cur))))
+  "Apply F to CUR's current value plus ARGS and write the result back
+   (=-gated); the new value, or nil when the write could not land. Throws
+   when CUR is not a writable cursor."
+  [cur f & args]
+  (if (writable-cursor? cur)
+    ((:cursor-apply cur) f args)
+    (not-writable! "cursor-swap!" cur)))

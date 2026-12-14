@@ -1,235 +1,492 @@
 (ns kmet.reakt.test-native-core
-  "The native reactive engine's contract: dependency capture, updates,
-   cursor writes and invalidation, mirroring kmet.reakt.test-reakt's core
-   coverage for the jank host's deref-ref read model."
-  (:require [clojure.string :as str]
-            [clojure.test :as t :refer [deftest is]]
+  "kmet.reakt.test-reakt and kmet.reakt.test-reakt-features ported to the
+   native engine: the same tests and expectations, with `@r` on library
+   refs spelled (r/deref-ref r). Omitted: the weak-registry tests (no weak
+   references on jank — the owner disposes) and .getWatches peeks (watch
+   removal is asserted by behavior instead)."
+  (:require [clojure.test :as t :refer [deftest is testing]]
             [kmet.reakt.core :as r]))
 
-(defn- threw
+(defn- threw-msg
+  "The message F threw (nil when it returned)."
   [f]
-  (try (f) false
-       (catch cpp/jank.runtime.object_ref _ true)))
+  (try (f) nil
+       (catch cpp/jank.runtime.object_ref e (or (ex-message e) "thrown"))))
 
-;; ── dependency capture ──────────────────────────────────────────────────────
+(defn- quietly
+  "Run F with *err* discarded (isolated-error paths print there)."
+  [f]
+  (let [result (atom nil)]
+    (with-out-str (binding [*err* *out*] (reset! result (f))))
+    @result))
 
-(deftest dependency-capture-and-narrow-invalidation
+(def ^:private rd r/deref-ref)
+
+;; ─── test-reakt ────────────────────────────────────────────────────────────
+
+(deftest test-changed-gate
+  (let [a (atom [1 2])]
+    (is (r/changed? a (atom [1 2])) "different identities are 'changed'")
+    (reset! a [1 2])
+    (is (not (r/changed? @a [1 2])) "equal values by = are not")
+    (is (r/changed? @a [1 3]))))
+
+(deftest test-derive-dep-discovery-and-gating
+  (testing "derive re-runs only on real dep changes; equal resets notify nobody"
+    (let [a (atom 1)
+          runs (atom 0)
+          fired (atom 0)
+          d (r/derive [a] (fn [v] (swap! runs inc) (* 10 v)))]
+      (is (= 10 (rd d)) "first deref derives lazily")
+      (r/watch-ref d :t (fn [& _] (swap! fired inc)))
+      (is (= 1 @runs))
+      (swap! a inc)
+      (is (= 20 (rd d)) "dep change re-derives")
+      (is (= 2 @runs))
+      (is (= 1 @fired) "one notification for the real output change")
+      (reset! a 2)
+      (is (= 2 @runs) "equal-value reset does not re-run")
+      (is (= 1 @fired) "equal-value reset adds no notification")
+      (r/dispose! d)))
+  (testing "extra deps read through tracked-deref join the set"
+    (let [a (atom 1)
+          b (atom 100)
+          d (r/derive [a] (fn [_] (+ @a (r/tracked-deref b))))]
+      (is (= 101 (rd d)))
+      (swap! b inc)
+      (is (= 102 (rd d)) "discovered dep re-derives")
+      (r/dispose! d))))
+
+(deftest test-tracking-scope-buckets-classify-once
+  (let [atoms (atom {})
+        rx (atom {})
+        a (atom 1)
+        x (r/make-reaction (fn [] (r/tracked-deref a)))
+        v (volatile! 1)]
+    (rd x)
+    (binding [r/*tracking-scope* [atoms rx]]
+      (r/tracked-deref a)
+      (r/tracked-deref x)
+      (r/tracked-deref v))
+    (is (= {a 1} @atoms) "the plain atom landed in :atoms")
+    (is (= {x 1} @rx) "the reaction landed in :rx keyed by ref")
+    (is (not (contains? @atoms v)) "the volatile landed nowhere")
+    (is (r/trackable-ref? a))
+    (is (r/trackable-ref? x))
+    (is (not (r/trackable-ref? (volatile! 1))))
+    (r/dispose! x)))
+
+(deftest test-on-tracked-read-runs-before-the-read
   (let [a (atom 1)
-        b (atom 10)
-        runs (atom 0)
-        rx (r/make-reaction (fn [] (swap! runs inc)
-                              (* 100 (r/tracked-deref a))))]
-    (is (= 100 (r/deref-ref rx)))
+        seen (atom [])]
+    (binding [r/*tracking-scope* [(atom {}) (atom {})]
+              r/*on-tracked-read* (fn [ref kind] (swap! seen conj [kind @ref]))]
+      (r/tracked-deref a))
+    (is (= [[:plain 1]] @seen))))
+
+(deftest test-cursor
+  (let [src (atom {:a {:b 1}})
+        cur (r/cursor src [:a :b])]
+    (is (= 1 (rd cur)))
+    (swap! src assoc-in [:a :b] 5)
+    (is (= 5 (rd cur)))
+    (is (= 5 (rd (r/cursor src :a :b))) "varargs keys normalize")
+    (is (= {:a {:b 5}} (rd (r/cursor src []))) "[] is the whole value")))
+
+(deftest test-writable-cursor
+  (testing "reads the slice; cursor-reset!/cursor-swap! write back"
+    (let [src (atom {:http {:transport :curl :timeout 5}})
+          cur (r/writable-cursor src [:http :transport])]
+      (is (= :curl (rd cur)))
+      (is (r/writable-cursor? cur))
+      (is (= :babashka (r/cursor-reset! cur :babashka)))
+      (is (= {:http {:transport :babashka :timeout 5}} @src))
+      (is (= "babashka" (r/cursor-swap! cur name)))
+      (is (= {:http {:transport "babashka" :timeout 5}} @src))
+      (is (= "babashka" (rd cur)) "the cursor sees its own write")
+      (is (= 7 (do (swap! src assoc-in [:http :transport] 5)
+                   (r/cursor-swap! cur + 1 1)))
+          "cursor-swap! passes extra args")))
+  (testing "varargs keys, the whole-value path [], and nested lenses"
+    (let [src (atom {:a {:b 1}})
+          cur (r/writable-cursor src :a :b)]
+      (is (= 1 (rd cur)))
+      (r/cursor-reset! cur 2)
+      (is (= {:a {:b 2}} @src)))
+    (let [src (atom {:whole 5})
+          whole (r/writable-cursor src [])]
+      (is (= {:whole 5} (rd whole)))
+      (r/cursor-reset! whole {:x 1})
+      (is (= {:x 1} @src) "[] replaces the value"))
+    (let [src (atom {:a {:b 1}})
+          outer (r/writable-cursor src [:a])
+          inner (r/writable-cursor outer [:b])]
+      (is (= 1 (rd inner)))
+      (r/cursor-reset! inner 9)
+      (is (= {:a {:b 9}} @src) "a writable cursor as source nests the write")))
+  (testing "writes are =-gated"
+    (let [src (atom {:n 1})
+          cur (r/writable-cursor src [:n])
+          fired (atom 0)]
+      (rd cur)
+      (r/watch-ref cur :w (fn [& _] (swap! fired inc)))
+      (r/cursor-reset! cur 1)
+      (r/flush!)
+      (is (zero? @fired) "equal write is silent")
+      (r/cursor-reset! cur 2)
+      (r/flush!)
+      (is (= 1 @fired) "a real write notifies once")))
+  (testing "a write is an ordinary source change for readers"
+    (let [src (atom {:n 1})
+          cur (r/writable-cursor src [:n])
+          runs (atom 0)
+          x (r/make-reaction (fn [] (swap! runs inc) (r/tracked-deref cur)))]
+      (is (= 1 (rd x)))
+      (is (= 2 (r/cursor-swap! cur inc)))
+      (is (= 1 @runs) "queued, not synchronous")
+      (r/flush!)
+      (is (= 2 (rd x)))
+      (is (= 2 @runs))))
+  (testing "read-only cursors and plain atoms refuse to be written"
+    (let [src (atom {:n 1})]
+      (is (not (r/writable-cursor? (r/cursor src [:n]))))
+      (is (not (r/writable-cursor? src)))
+      (is (re-find #"not a writable cursor"
+                   (str (threw-msg #(r/cursor-reset! (r/cursor src [:n]) 2)))))
+      (is (re-find #"not a writable cursor"
+                   (str (threw-msg #(r/cursor-swap! src inc)))))
+      (is (= {:n 1} @src))))
+  (testing "a disposed cursor is inert"
+    (let [src (atom {:n 1})
+          cur (r/writable-cursor src [:n])]
+      (is (= 1 (rd cur)))
+      (r/dispose! cur)
+      (is (nil? (rd cur)) "derefs answer nil")
+      (is (nil? (r/cursor-reset! cur 9)))
+      (is (nil? (r/cursor-swap! cur inc)))
+      (is (= {:n 1} @src))))
+  (testing "a write through a disposed nested lens is refused"
+    (let [src (atom {:a {:b 1}})
+          outer (r/writable-cursor src [:a])
+          inner (r/writable-cursor outer [:b])]
+      (is (= 1 (rd inner)))
+      (r/cursor-reset! inner 2)
+      (is (= {:a {:b 2}} @src))
+      (r/dispose! outer)
+      (is (nil? (r/cursor-reset! inner 9)) "the refusal propagates")
+      (is (= {:a {:b 2}} @src))))
+  (testing "a reaction source is rejected at construction"
+    (let [src (atom {:n 1})]
+      (is (re-find #"source must be a plain atom"
+                   (str (threw-msg #(r/writable-cursor (r/cursor src [:n]) [:deeper])))))
+      (is (re-find #"source must be a plain atom"
+                   (str (threw-msg #(r/writable-cursor (r/make-reaction (fn [] 1)) []))))))))
+
+(deftest test-manual-track-lazy-and-disposed
+  (let [runs (atom 0)
+        tr (r/make-reaction (fn [] (swap! runs inc) 1) {:auto-run? false})]
+    (is (zero? @runs) "no eager run")
+    (is (= 1 (rd tr)))
+    (is (= 1 (rd tr)) "cached hand-back")
     (is (= 1 @runs))
-    ;; a change to the tracked dep marks dirty and enqueues
-    (reset! b 20)
-    (is (= 0 (r/queued-count)) "an unread atom is not a dependency")
-    (reset! a 2)
-    (is (= 1 (r/queued-count)))
-    (is (= 1 (r/flush!)))
-    (is (= 200 (r/deref-ref rx)))
-    (is (= 2 @runs) "one re-run per dep change")
-    ;; an = change does not invalidate
-    (reset! a 2)
-    (is (= 0 (r/queued-count)))
-    (r/dispose! rx)))
+    (r/dispose! tr)
+    (is (nil? (rd tr)) "disposed refs deref nil")))
 
-(deftest dropped-reads-unwatch
+(deftest test-manual-track-disposes-with-its-last-watcher
+  (let [tr (r/make-reaction (fn [] 1) {:auto-run? false})]
+    (rd tr)
+    (r/watch-ref tr :a (fn [& _]))
+    (r/unwatch-ref tr :a)
+    (is (= :disposed (:state (r/reaction-state tr))))))
+
+(deftest test-flush-and-queued-count
+  (testing "batch queue drains and settles chained dirt"
+    (let [a (atom 1)
+          b (r/make-reaction (fn [] (inc (r/tracked-deref a))))]
+      (is (= 2 (rd b)))
+      (is (zero? (r/queued-count)))
+      (swap! a inc)
+      (is (pos? (r/queued-count)))
+      (r/flush!)
+      (is (zero? (r/queued-count)))
+      (is (= 3 (rd b)))
+      (r/dispose! b)))
+  (testing "repeat invalidations collapse into one queue entry"
+    (let [a (atom 1)
+          b (r/make-reaction (fn [] (r/tracked-deref a)))]
+      (rd b)
+      (swap! a inc)
+      (swap! a inc)
+      (reset! a 10)
+      (is (= 1 (r/queued-count)))
+      (r/flush!)
+      (is (= 10 (rd b)))
+      (r/dispose! b)))
+  (testing "sticky failure: deref rethrows without re-running until change"
+    (let [fail? (atom true)
+          runs (atom 0)
+          x (r/make-reaction
+             (fn [] (swap! runs inc)
+               (when @fail? (throw (ex-info "boom" {})))
+               :ok))]
+      (is (= "boom" (threw-msg #(rd x))))
+      (is (= "boom" (threw-msg #(rd x))) "second deref rethrows")
+      (is (= 1 @runs) "body did not re-execute")
+      (reset! fail? false)
+      (r/force-run! x)
+      (is (= :ok (rd x)) "force-run! retries through sticky failure")
+      (r/dispose! x))))
+
+(deftest test-failed-reaction-requeues-on-the-next-dep-change
+  (let [a (atom 0)
+        fail? (atom false)
+        d (r/make-reaction (fn []
+                             (when @fail? (throw (ex-info "boom" {})))
+                             (r/tracked-deref a)))]
+    (is (= 0 (rd d)))
+    (reset! fail? true)
+    (swap! a inc)
+    (is (pos? (r/queued-count)))
+    (is (= "boom" (threw-msg r/flush!)) "the queued run fails")
+    (is (= :failed (:state (r/reaction-state d))))
+    (reset! fail? false)
+    (swap! a inc)
+    (is (pos? (r/queued-count)) "a recovered reaction re-enqueues")
+    (r/flush!)
+    (is (= 2 (rd d)))
+    (r/dispose! d)))
+
+(deftest test-cyclic-reactions-throw
+  (let [a (atom 0)
+        x (r/make-reaction (fn [] (let [v (r/tracked-deref a)]
+                                    (swap! a inc)
+                                    v)))]
+    (is (some? (threw-msg #(rd x))) "a self-dirtying body does not converge")
+    (r/dispose! x)
+    (r/discard-queued!)))
+
+(deftest test-discard-queued-drops-without-running
+  (let [a (atom 0)
+        runs (atom 0)
+        d (r/derive [a] (fn [v] (swap! runs inc) v))]
+    (is (= 0 (rd d)))
+    (swap! a inc)
+    (is (pos? (r/queued-count)))
+    (r/discard-queued!)
+    (is (zero? (r/queued-count)))
+    (is (= 1 @runs) "discard never ran the body")
+    (r/dispose! d)))
+
+(deftest test-enqueue-hook-fires-per-new-invalidation
   (let [a (atom 1)
-        read-a? (atom true)
-        rx (r/make-reaction (fn [] (if @read-a? (r/tracked-deref a) :static)))]
-    (is (= 1 (r/deref-ref rx)))
-    (is (contains? (set (get (r/reaction-state rx) :watching)) a))
-    (reset! read-a? false)
-    (r/invalidate! rx)
-    (is (= :static (r/deref-ref rx)))
-    (is (not (contains? (set (get (r/reaction-state rx) :watching)) a))
-        "a read the body stopped taking is unwatched")
-    (reset! a 99)
-    (is (= :static (r/deref-ref rx)) "no stale re-run")
-    (r/dispose! rx)))
+        wakes (atom 0)
+        d (r/derive [a] identity)]
+    (rd d)
+    (r/set-enqueue-hook! #(swap! wakes inc))
+    (swap! a inc)
+    (is (= 1 @wakes) "a newly queued reaction wakes the host once")
+    (swap! a inc)
+    (is (= 1 @wakes) "a reaction already queued needs no second wake")
+    (r/flush!)
+    (swap! a inc)
+    (is (= 2 @wakes) "settled again, the next invalidation wakes")
+    (r/set-enqueue-hook! nil)
+    (r/dispose! d)))
 
-(deftest nested-reads-are-tracked
+(deftest test-enqueue-hook-failure-is-isolated
+  (let [a (atom 1)
+        d (r/derive [a] identity)]
+    (rd d)
+    (r/set-enqueue-hook! (fn [] (throw (ex-info "hook boom" {}))))
+    (quietly #(swap! a inc))
+    (is (= 2 @a) "the mutating write survives a throwing hook")
+    (r/set-enqueue-hook! nil)
+    (r/dispose! d)))
+
+(deftest test-dep-written-mid-run-still-invalidates
+  (let [a (atom 0)
+        writes (atom 0)
+        x (r/make-reaction (fn []
+                             (let [v (r/tracked-deref a)]
+                               (when (= 0 v)
+                                 (swap! writes inc)
+                                 (reset! a 1))
+                               v)))]
+    (is (= 1 (rd x)) "the mid-run write is not cached over")
+    (is (= 1 (rd x)))
+    (is (= 1 @writes) "no re-run loop")
+    (is (= :idle (:state (r/reaction-state x))))
+    (r/dispose! x)))
+
+(deftest test-mid-run-write-on-a-child-reaction-is-seen
+  (let [a (atom 0)
+        child (r/make-reaction (fn [] (r/tracked-deref a)))
+        parent (r/make-reaction (fn []
+                                  (let [v (rd child)]
+                                    (when (= 0 v)
+                                      (reset! a 1)
+                                      (r/force-run! child))
+                                    v)))]
+    (is (= 1 (rd parent)) "parent sees the child's mid-run change")
+    (r/dispose! parent)
+    (r/dispose! child)))
+
+(deftest test-registration-lifecycle-and-dep-unwatch
+  (let [before (r/live-reaction-count)
+        a (atom 1)
+        x (r/make-reaction (fn [] (r/tracked-deref a)))]
+    (is (= (inc before) (r/live-reaction-count)))
+    (is (= 1 (rd x)))
+    (swap! a inc)
+    (is (pos? (r/queued-count)) "the dep watch enqueued the reaction")
+    (r/flush!)
+    (is (= 2 (rd x)))
+    (r/dispose! x)
+    (is (= before (r/live-reaction-count)))
+    (is (zero? (r/queued-count)))
+    (swap! a inc)
+    (is (zero? (r/queued-count)) "a disposed reaction is never enqueued")
+    (is (nil? (rd x)))
+    (r/dispose! x)
+    (is (= before (r/live-reaction-count)) "dispose is idempotent")))
+
+;; ─── test-reakt-features ───────────────────────────────────────────────────
+
+(deftest test-in-reaction-predicate
+  (let [a (atom 1)
+        inside (atom nil)
+        x (r/make-reaction (fn [] (reset! inside (r/in-reaction?))
+                             (r/tracked-deref a)))]
+    (is (not (r/in-reaction?)))
+    (is (= 1 (rd x)))
+    (is @inside)
+    (r/dispose! x)))
+
+(deftest test-reaction-macro
+  (let [a (atom 7)
+        x (r/reaction (+ 1 (r/tracked-deref a)))]
+    (is (= 8 (rd x)))
+    (swap! a inc)
+    (r/flush!)
+    (is (= 9 (rd x)))
+    (r/dispose! x)))
+
+(deftest test-nested-reads-are-tracked
   (let [a (atom 1)
         inner (r/make-reaction (fn [] (inc (r/tracked-deref a))))
-        outer (r/make-reaction (fn [] (* 10 (r/deref-ref inner))))]
-    (is (= 20 (r/deref-ref outer)))
+        outer (r/make-reaction (fn [] (* 10 (rd inner))))]
+    (is (= 20 (rd outer)))
     (reset! a 3)
     (r/flush!)
-    (is (= 40 (r/deref-ref outer)) "the outer re-ran through the inner")
+    (is (= 40 (rd outer)))
     (r/dispose! outer)
     (r/dispose! inner)))
 
-(deftest in-reaction-and-derive
-  (is (false? (r/in-reaction?)))
-  (let [a (atom 2)
-        b (atom 3)
-        d (r/derive [a b] +)]
-    (is (= 5 (r/deref-ref d)))
-    (reset! b 10)
-    (r/flush!)
-    (is (= 12 (r/deref-ref d)))
-    (r/dispose! d)))
+(deftest test-make-reaction-options
+  (testing "auto-run callback"
+    (let [a (atom 1)
+          calls (atom [])
+          x (r/make-reaction (fn [] (r/tracked-deref a))
+                             {:auto-run? (fn [react] (swap! calls conj react))})]
+      (is (= 1 (rd x)))
+      (swap! a inc)
+      (is (= [x] @calls))
+      (r/flush!)
+      (is (= 2 (rd x)))
+      (r/dispose! x)))
+  (testing "invalidate!"
+    (let [a (atom 1)
+          runs (atom 0)
+          x (r/make-reaction (fn [] (swap! runs inc) (r/tracked-deref a)))]
+      (is (= 1 (rd x)))
+      (r/invalidate! x)
+      (is (= :dirty (:state (r/reaction-state x))))
+      (is (= 1 (rd x)))
+      (is (= 2 @runs))
+      (r/dispose! x)))
+  (testing "add-on-dispose!"
+    (let [a (atom 1)
+          calls (atom [])
+          x (r/make-reaction (fn [] (r/tracked-deref a)))]
+      (r/add-on-dispose! x (fn [react] (swap! calls conj react)))
+      (rd x)
+      (r/dispose! x)
+      (is (= [x] @calls)))))
 
-;; ── updates and scheduling ──────────────────────────────────────────────────
+(deftest test-rerun-without-deps-option
+  (let [runs (atom 0)
+        x (r/make-reaction (fn [] (swap! runs inc) 5) {:rerun-without-deps? true})]
+    (is (= 5 (rd x)))
+    (is (= 5 (rd x)))
+    (is (= 2 @runs) "a depless body re-runs")
+    (r/dispose! x))
+  (let [a (atom 1)
+        runs (atom 0)
+        x (r/make-reaction (fn [] (swap! runs inc) (r/tracked-deref a))
+                           {:rerun-without-deps? true :implicit-deps [a]})]
+    (is (= 1 (rd x)))
+    (is (= 1 (rd x)))
+    (is (= 2 @runs) "implicit deps do not count as real ones")
+    (r/dispose! x)))
 
-(deftest watch-fires-only-on-output-change
+(deftest test-watcher-error-isolation
+  (let [a (atom 1)
+        order (atom [])
+        x (r/make-reaction (fn [] (r/tracked-deref a)))]
+    (rd x)
+    (r/watch-ref x :first (fn [& _] (swap! order conj :first)
+                            (throw (ex-info "first" {}))))
+    (r/watch-ref x :second (fn [& _] (swap! order conj :second)))
+    (swap! a inc)
+    (quietly r/flush!)
+    (is (= #{:first :second} (set @order)))
+    (is (= 2 (rd x)))
+    (r/dispose! x)))
+
+(deftest test-watcher-shape
   (let [a (atom 1)
         seen (atom [])
-        rx (r/make-reaction (fn [] (r/tracked-deref a)))]
-    (r/watch-ref rx :w (fn [old new] (swap! seen conj [old new])))
-    (is (= 1 (r/deref-ref rx)))
-    (is (empty? @seen) "the first run notifies nobody")
+        x (r/make-reaction (fn [] (r/tracked-deref a)))]
+    (rd x)
+    (r/watch-ref x :w (fn [k ref old new] (swap! seen conj [k (= ref x) old new])))
+    (swap! a inc)
+    (r/flush!)
+    (is (= [[:w true 1 2]] @seen) "(key ref old new), as on Babashka")
+    (r/dispose! x)))
+
+(deftest test-equal-output-does-not-fire-watcher
+  (let [a (atom 2)
+        fired (atom 0)
+        x (r/make-reaction (fn [] (if (odd? (r/tracked-deref a)) :other 0)))]
+    (rd x)
+    (r/watch-ref x :w (fn [& _] (swap! fired inc)))
+    (swap! a inc)
+    (swap! a dec)
+    (r/flush!)
+    (is (zero? @fired))
     (reset! a 1)
     (r/flush!)
-    (is (empty? @seen) "an = dep change produced the same output")
-    (reset! a 7)
+    (is (= 1 @fired))
+    (r/dispose! x)))
+
+(deftest test-unwatch-ref
+  (let [a (atom 1)
+        x (r/make-reaction (fn [] (r/tracked-deref a)))
+        first-n (atom 0)
+        second-n (atom 0)]
+    (rd x)
+    (r/watch-ref x :first (fn [& _] (swap! first-n inc)))
+    (r/watch-ref x :second (fn [& _] (swap! second-n inc)))
+    (r/unwatch-ref x :first)
+    (swap! a inc)
     (r/flush!)
-    (is (= [[1 7]] @seen))
-    (r/dispose! rx)))
+    (is (zero? @first-n))
+    (is (= 1 @second-n))
+    (r/dispose! x)))
 
-(deftest enqueue-hook-and-queued-count
-  (let [hooked (atom [])
-        a (atom 1)
-        rx (r/make-reaction (fn [] (r/tracked-deref a)))]
-    (r/set-enqueue-hook! (fn [_rx] (swap! hooked conj :wake)))
-    (is (= 1 (r/deref-ref rx)) "the first read discovers the dependency")
-    (reset! a 5)
-    (is (= [:wake] @hooked))
-    (is (= 1 (r/queued-count)))
-    (r/discard-queued!)
-    (is (= 0 (r/queued-count)))
-    (r/set-enqueue-hook! nil)
-    (r/dispose! rx)))
-
-(deftest auto-run-callback-scheduling
-  (let [a (atom 1)
-        invalidated (atom [])
-        rx (r/make-reaction (fn [] (r/tracked-deref a))
-                            {:auto-run? (fn [r] (swap! invalidated conj r))})]
-    (is (= 1 (r/deref-ref rx)))
-    (reset! a 2)
-    (is (= 1 (count @invalidated)) "the callback ran instead of any queueing")
-    (is (= 0 (r/queued-count)))
-    (is (= 2 (r/deref-ref rx)) "the callback's dirty flag still re-runs reads")
-    (r/dispose! rx)))
-
-(deftest sticky-caught-error
-  (let [a (atom 1)
-        fail? (atom false)
-        rx (r/make-reaction (fn [] (if @fail?
-                                     (throw (ex-info "boom" {}))
-                                     (r/tracked-deref a))))]
-    (is (= 1 (r/deref-ref rx)))
-    (reset! fail? true)
-    (reset! a 2)
-    (r/flush!)
-    (is (threw #(r/deref-ref rx)) "the caught error rethrows without a re-run")
-    ;; force-run! retries through the failure
-    (reset! fail? false)
-    (r/force-run! rx)
-    (is (= 2 (r/deref-ref rx)))
-    (r/dispose! rx)))
-
-;; ── cursors ────────────────────────────────────────────────────────────────
-
-(deftest read-only-cursor-tracks-the-source
-  (let [a (atom {:ui {:theme "dark"}})
-        cur (r/cursor a [:ui :theme])]
-    (is (= "dark" (r/deref-ref cur)))
-    (let [runs (atom 0)
-          rx (r/make-reaction (fn [] (swap! runs inc) (r/deref-ref cur)))]
-      (is (= "dark" (r/deref-ref rx)))
-      (swap! a assoc-in [:ui :theme] "light")
-      (r/flush!)
-      (is (= "light" (r/deref-ref rx)) "a reaction over the cursor re-ran")
-      (r/dispose! rx))
-    (r/dispose! cur)))
-
-(deftest writable-cursor-writes-through
-  (let [a (atom {:ui {:theme "dark"}})
-        w (r/writable-cursor a [:ui :theme])]
-    (is (r/writable-cursor? w))
-    (is (= "dark" (r/deref-ref w)))
-    (is (= "light" (r/cursor-reset! w "light")))
-    (is (= {:ui {:theme "light"}} @a))
-    (is (= "LIGHT" (r/cursor-swap! w str/upper-case)))
-    (is (= {:ui {:theme "LIGHT"}} @a))
-    ;; =-gated: an equal write touches neither source nor watchers
-    (let [before @a]
-      (is (= "LIGHT" (r/cursor-reset! w "LIGHT")))
-      (is (identical? before @a)))
-    (r/dispose! w)))
-
-(deftest nested-lenses-compose
-  (let [a (atom {:ui {:theme "dark" :size 2}})
-        w (r/writable-cursor a [:ui])
-        nested (r/writable-cursor w [:theme])]
-    (is (= "dark" (r/deref-ref nested)))
-    ;; the engine answers the value the source lens took (the Babashka
-    ;; write-through returns the source's -cursor-set result)
-    (is (= {:theme "light" :size 2} (r/cursor-reset! nested "light")))
-    (is (= {:ui {:theme "light" :size 2}} @a))
-    (r/dispose! nested)
-    (r/dispose! w)))
-
-(deftest disposed-lens-refuses-writes
-  (let [a (atom {:x 1})
-        w (r/writable-cursor a [:x])]
-    (r/dispose! w)
-    (is (nil? (r/cursor-reset! w 99)))
-    (is (nil? (r/cursor-swap! w inc)))
-    (is (nil? (r/deref-ref w)) "a disposed cursor is inert")
-    (is (= {:x 1} @a) "nothing wrote through the dead lens")))
-
-(deftest non-writable-ref-throws
-  (let [a (atom {})]
-    (is (threw #(r/cursor-reset! a 1)))
-    (is (threw #(r/cursor-swap! (r/cursor a [:x]) inc)))))
-
-;; ── tracking scope ─────────────────────────────────────────────────────────
-
-(deftest tracking-scope-buckets
-  (let [a (atom 1)
-        rx (r/make-reaction (fn [] (r/tracked-deref a)))
-        atoms-bucket (atom {})
-        rx-bucket (atom {})
-        read-plain? (atom false)]
-    (reset! read-plain? false)
-    (binding [r/*tracking-scope* [atoms-bucket nil rx-bucket]
-              r/*on-tracked-read* (fn [ref kind] (when (= :plain kind)
-                                                  (reset! read-plain? true)))]
-      (r/tracked-deref rx)
-      (is (contains? @rx-bucket rx) "the rx read landed in the RX bucket")
-      (r/tracked-deref a)
-      (is (contains? @atoms-bucket a) "the plain read landed in the ATOMS bucket")
-      (is @read-plain? "the tracked-read hook fired"))
-    (r/dispose! rx)))
-
-;; ── bookkeeping ────────────────────────────────────────────────────────────
-
-(deftest dispose-teardown
-  (let [before (r/live-reaction-count)
-        a (atom 1)
-        rx (r/make-reaction (fn [] (r/tracked-deref a)))
-        disposed! (atom false)]
-    (is (= (inc before) (r/live-reaction-count)))
-    (r/add-on-dispose! rx (fn [_] (reset! disposed! true)))
-    (is (= 1 (r/deref-ref rx)))
-    (r/dispose! rx)
-    (r/dispose! rx)  ; idempotent
-    (is @disposed!)
-    (is (= before (r/live-reaction-count)))
-    (is (= :disposed (:state (r/reaction-state rx))))
-    (reset! a 9)
-    (is (= 0 (r/queued-count)) "a disposed reaction cannot be enqueued")))
-
-(deftest add-on-dispose-after-disposal-runs-immediately
-  (let [rx (r/make-reaction (fn [] 1))
-        ran (atom false)]
-    (r/dispose! rx)
-    (r/add-on-dispose! rx (fn [_] (reset! ran true)))
-    (is @ran)))
+(deftest test-deref-ref-reads-plain-refs
+  (is (= 3 (rd (atom 3))))
+  (is (= 4 (rd (volatile! 4)))))
 
 (let [result (t/run-tests)]
   (when-not (t/successful? result)

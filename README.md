@@ -12,19 +12,22 @@ The JVM suite uses `clojure -M:test`.
 
 ## ClojureNative
 
-`src/kmet/reakt/core.jank` is the jank host's engine: the same semantics
-over map handles instead of reify'd IDeref refs.
+`src/kmet/reakt/core.jank` is the jank host's engine. It mirrors `core.clj`
+function for function (cell states, queue dedup, mid-run staleness checks,
+reentrancy-guarded `flush!`, isolated watchers and hooks); only the object
+model differs:
 
-- Read a reaction or cursor with `(kmet.reakt.core/deref-ref r)` — `@r`
-  does not compile against a handle, because jank has no protocols or
-  records for a custom deref. `tracked-deref` is unchanged in shape.
-- There is no weak-reference registry on jank: a reaction's dependency
-  watches hold it until `dispose!`. Owners dispose (the engine was already
-  owned-liveness-first); nothing is auto-collected.
-- A disposed ref answers nil on reads and refuses cursor writes (nil), the
-  Babashka engine's inert-cursor contract.
+- Reactions and cursors are map handles, so read them with
+  `(kmet.reakt.core/deref-ref r)` instead of `@r`. `deref-ref` also derefs
+  plain refs, so porting is mechanical. `tracked-deref` is unchanged.
+- There is no weak-reference registry: a reaction's dependency watches hold
+  it until `dispose!`. Owners dispose; nothing is auto-collected.
+- Only atoms are plain trackable refs (jank vars take no watches).
 
     jank --module-path src:test run test/native_reakt.jank
+
+The native suite ports `test_reakt.clj` and `test_reakt_features.clj`;
+`test_weak.clj` has no native counterpart.
 
 ## License
 
