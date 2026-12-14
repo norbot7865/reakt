@@ -37,7 +37,7 @@ model differs:
     cache) pins them until the cache entry is disposed.
   - Native weak references are not available: a Boehm GC disappearing link
     on a jank object crashed the collector (`GC_is_marked` in `GC_finalize`)
-    in a probe, so do not build on that (kmetia-ckk).
+    in a probe, so do not build on that (kmetia-tdz).
 - Only atoms are plain trackable refs (jank vars take no watches).
 
     jank --module-path src:test run test/native_reakt.jank
