@@ -22,6 +22,22 @@
 
 (def ^:private rd r/deref-ref)
 
+(cpp/raw "#include <jank/runtime/core.hpp>
+#include <jank/runtime/obj/atom.hpp>
+#include <jank/runtime/obj/persistent_hash_map.hpp>
+namespace native_reakt_test {
+  inline long long watch_count(jank::runtime::object_ref const a) {
+    auto const at{ jank::runtime::try_object<jank::runtime::obj::atom>(a) };
+    auto const locked{ at->watches.rlock() };
+    return static_cast<long long>((*locked)->count());
+  }
+}")
+
+(defn- watch-count
+  "How many watches ATOM carries — the native `(count (.getWatches a))`."
+  [a]
+  (cpp/native_reakt_test.watch_count a))
+
 ;; ─── test-reakt ────────────────────────────────────────────────────────────
 
 (deftest test-changed-gate
@@ -487,6 +503,115 @@
 (deftest test-deref-ref-reads-plain-refs
   (is (= 3 (rd (atom 3))))
   (is (= 4 (rd (volatile! 4)))))
+
+
+;; ─── lifetimes without weak references (kmetia-rfa.3) ──────────────────────
+
+(deftest test-dispose-releases-dep-watches-and-registry
+  (let [before (r/live-reaction-count)
+        a (atom 1)
+        x (r/make-reaction (fn [] (r/tracked-deref a)))]
+    (is (zero? (watch-count a)) "nothing watches before the first run")
+    (rd x)
+    (is (= 1 (watch-count a)) "the first run installed one dep watch")
+    (r/dispose! x)
+    (is (zero? (watch-count a)) "dispose unwatched the dep")
+    (is (= before (r/live-reaction-count)) "dispose left the registry")
+    (r/dispose! x)
+    (is (zero? (watch-count a)) "dispose is idempotent")))
+
+(deftest test-create-dispose-cycles-do-not-accumulate
+  (let [before (r/live-reaction-count)
+        a (atom 0)
+        b (atom 0)]
+    (dotimes [i 200]
+      (let [x (r/make-reaction (fn [] (+ (r/tracked-deref a) (r/tracked-deref b))))
+            c (r/cursor a [])
+            w (r/writable-cursor a [])]
+        (rd x) (rd c) (rd w)
+        (r/watch-ref x :w (fn [& _]))
+        (r/dispose! x) (r/dispose! c) (r/dispose! w)))
+    (is (zero? (watch-count a)) "every dep watch was released")
+    (is (zero? (watch-count b)))
+    (is (= before (r/live-reaction-count)) "no registry entries left")
+    (is (zero? (r/queued-count)))))
+
+(deftest test-chained-reactions-release-in-any-order
+  (let [a (atom 1)
+        inner (r/make-reaction (fn [] (inc (r/tracked-deref a))))
+        outer (r/make-reaction (fn [] (* 2 (rd inner))))]
+    (is (= 4 (rd outer)))
+    (is (= 1 (watch-count a)))
+    (r/dispose! inner)
+    (is (zero? (watch-count a)) "disposing the inner released the atom watch")
+    (r/dispose! outer)
+    (is (zero? (watch-count a)))))
+
+(deftest test-callbacks-stop-after-disposal
+  (let [a (atom 1)
+        runs (atom 0)
+        fired (atom 0)
+        auto (atom 0)
+        x (r/make-reaction (fn [] (swap! runs inc) (r/tracked-deref a)))
+        y (r/make-reaction (fn [] (r/tracked-deref a))
+                           {:auto-run? (fn [_] (swap! auto inc))})]
+    (rd x) (rd y)
+    (r/watch-ref x :w (fn [& _] (swap! fired inc)))
+    (swap! a inc)
+    (is (= 1 @auto) "the auto-run callback fired once while alive")
+    (r/dispose! x)
+    (r/dispose! y)
+    (swap! a inc)
+    (swap! a inc)
+    (r/flush!)
+    (is (= 1 @runs) "the body never ran again")
+    (is (zero? @fired) "no watcher fired")
+    (is (= 1 @auto) "the auto-run callback never fired again")
+    (is (zero? (r/queued-count)))))
+
+(deftest test-dispose-hooks-run-once-and-release-captured-state
+  (let [calls (atom 0)
+        x (r/make-reaction (fn [] 1) {:on-dispose (fn [_] (swap! calls inc))})]
+    (rd x)
+    (r/dispose! x)
+    (r/dispose! x)
+    (is (= 1 @calls) "the disposer ran exactly once")
+    (is (= {:state :disposed :value nil :watching []} (r/reaction-state x))
+        "the cached value and dependency list were dropped")))
+
+(deftest test-dispose-while-queued-removes-from-the-queue
+  (let [a (atom 1)
+        x (r/make-reaction (fn [] (r/tracked-deref a)))]
+    (rd x)
+    (swap! a inc)
+    (is (= 1 (r/queued-count)))
+    (r/dispose! x)
+    (is (zero? (r/queued-count)) "a disposed reaction leaves the queue")))
+
+(deftest test-manual-track-self-disposes-and-releases
+  (let [before (r/live-reaction-count)
+        a (atom 1)
+        tr (r/make-reaction (fn [] (r/tracked-deref a)) {:auto-run? false})]
+    (rd tr)
+    (r/watch-ref tr :a (fn [& _]))
+    (is (= 1 (watch-count a)))
+    (r/unwatch-ref tr :a)
+    (is (zero? (watch-count a)) "the last watcher leaving released the dep watch")
+    (is (= before (r/live-reaction-count)))))
+
+(deftest test-owner-scope-disposes-everything-it-created
+  ;; the idiom that replaces weak-reference collection: an owner collects
+  ;; what it creates and disposes it together
+  (let [before (r/live-reaction-count)
+        a (atom 1)
+        made (atom [])
+        make! (fn [f] (let [x (r/make-reaction f)] (swap! made conj x) x))
+        x (make! (fn [] (r/tracked-deref a)))
+        y (make! (fn [] (inc (rd x))))]
+    (is (= 2 (rd y)))
+    (doseq [r @made] (r/dispose! r))
+    (is (zero? (watch-count a)))
+    (is (= before (r/live-reaction-count)))))
 
 (let [result (t/run-tests)]
   (when-not (t/successful? result)
